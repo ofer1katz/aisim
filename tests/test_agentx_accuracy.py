@@ -237,7 +237,7 @@ def test_reviewed_database_pin_overrides_current_slot_and_never_borrows_data(tmp
         "aisim_core": SimpleNamespace(),
         "aisim.compiler": SimpleNamespace(prediction_to_replay_spec=lambda value: value),
         # No get_latest_database_version: the reviewed pin must take precedence.
-        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
         "aisim.replay.dashboard": SimpleNamespace(),
         # The predictor reads operation data from the default systems root; point it at the fixture
         # instead of downloading the pinned dataset.
@@ -323,7 +323,7 @@ def test_measured_cpu_overhead_needs_the_stated_serving_host_cpu(tmp_path, monke
         ),
         "aisim_core": SimpleNamespace(),
         "aisim.compiler": SimpleNamespace(prediction_to_replay_spec=compile_spec),
-        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
         "aisim.replay.dashboard": SimpleNamespace(),
         "aisim_core.data.default_systems": SimpleNamespace(default_systems_path=lambda: tmp_path / "systems"),
     }
@@ -372,7 +372,7 @@ def stubbed_host_cost_predict(tmp_path, monkeypatch, *, compiled, engine=None, l
         "aisim.compiler": SimpleNamespace(
             prediction_to_replay_spec=with_lookup if lookup_parameter else without_lookup
         ),
-        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
         "aisim.replay.dashboard": SimpleNamespace(build_replay_dashboard_data=lambda *a, **k: {}),
         "aisim_core.data.default_systems": SimpleNamespace(default_systems_path=lambda: tmp_path / "systems"),
     }
@@ -561,7 +561,7 @@ def test_optional_wheel_feature_capabilities_report_unsupported(tmp_path, monkey
         "aisim": api,
         "aisim_core": SimpleNamespace(),
         "aisim.compiler": SimpleNamespace(prediction_to_replay_spec=lambda _: {}),
-        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
         "aisim.replay.dashboard": SimpleNamespace(),
         "aisim_core.sdk.utils": SimpleNamespace()
         if missing == "lookup"
@@ -1483,7 +1483,7 @@ def predict_modules(tmp_path):
         "aisim": api,
         "aisim_core": SimpleNamespace(),
         "aisim.compiler": SimpleNamespace(prediction_to_replay_spec=lambda value: value),
-        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
         "aisim.replay.dashboard": SimpleNamespace(),
         "aisim_core.data.default_systems": SimpleNamespace(default_systems_path=lambda: tmp_path / "systems"),
     }
