@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Hybrid checkpoint contract adapted and modified from SGLang (Apache-2.0).
 // Copyright 2023-2026 SGLang Team.
+// Source: https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/runtime_context.py
 // TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 overlap-scheduler batch depth
 // adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
-// Source: https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/runtime_context.py
 // See THIRD_PARTY_NOTICES.md for the complete source list and modification scope.
 // Modified behavioral adaptation of SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
@@ -655,24 +655,27 @@ pub enum TrtllmCapacityPolicy {
 }
 
 /// Serializable TensorRT-LLM scheduler controls.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrtllmConfig {
     /// Capacity scheduler policy.
     pub capacity_scheduler_policy: TrtllmCapacityPolicy,
-    /// PyExecutor's overlap scheduler (`disable_overlap_scheduler: false`,
-    /// TensorRT-LLM's default). The executor forms and launches pass k+1
-    /// while pass k runs and processes pass k's outputs afterwards, so the
-    /// engine keeps two batches committed, as vLLM async scheduling does.
-    pub overlap_scheduler: bool,
+    /// PyExecutor's overlap scheduler (`disable_overlap_scheduler: false`).
+    /// The executor forms and launches pass k+1 while pass k runs and
+    /// processes pass k's outputs afterwards, so the engine keeps two batches
+    /// committed, as vLLM async scheduling does. Unset follows the worker
+    /// role: on for aggregated and decode workers, off for disaggregated
+    /// prefill workers, which TensorRT-LLM's disaggregated deployments run
+    /// with `disable_overlap_scheduler: true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlap_scheduler: Option<bool>,
 }
 
-impl Default for TrtllmConfig {
-    fn default() -> Self {
-        Self {
-            capacity_scheduler_policy: TrtllmCapacityPolicy::default(),
-            overlap_scheduler: true,
-        }
+impl TrtllmConfig {
+    /// Whether the overlap scheduler runs on a worker of this role.
+    pub fn overlap_scheduler_for(&self, worker_type: WorkerType) -> bool {
+        self.overlap_scheduler
+            .unwrap_or(worker_type != WorkerType::Prefill)
     }
 }
 
@@ -1818,7 +1821,7 @@ impl EngineConfig {
                         && self.aic_nextn.is_some()
                         && !self.has_recurrent_state())
             }
-            Backend::Trtllm => self.trtllm.overlap_scheduler,
+            Backend::Trtllm => self.trtllm.overlap_scheduler_for(self.worker_type),
             Backend::Sglang => false,
         };
         if overlapped { 2 } else { 1 }
@@ -2262,6 +2265,14 @@ impl EngineConfig {
         );
         if let Some(nextn) = self.aic_nextn {
             normalize_conditional_accept_rates(nextn, self.aic_nextn_accept_rates.as_deref())?;
+            // TensorRT-LLM verifies a whole draft round or none, so a smaller
+            // budget would never schedule a generation step.
+            ensure!(
+                self.backend != Backend::Trtllm
+                    || self.worker_type == WorkerType::Prefill
+                    || self.max_num_batched_tokens > nextn,
+                "backend=trtllm with aic_nextn requires max_num_batched_tokens of at least aic_nextn + 1, one whole verification round"
+            );
             ensure!(
                 self.decode_speedup_ratio == 1.0,
                 "aic_nextn requires decode_speedup_ratio=1.0 because MTP output acceleration is modeled by burst sampling"
@@ -5021,24 +5032,69 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::aggregated(WorkerType::Aggregated, 2)]
+    #[case::decode(WorkerType::Decode, 2)]
+    #[case::prefill(WorkerType::Prefill, 1)]
+    fn trtllm_overlap_scheduler_default_follows_the_worker_role(
+        #[case] worker_type: WorkerType,
+        #[case] default_depth: usize,
+    ) {
+        let mut config: EngineConfig =
+            serde_json::from_value(serde_json::json!({ "backend": "trtllm" })).unwrap();
+        config.worker_type = worker_type;
+        assert_eq!(config.trtllm.overlap_scheduler, None);
+        assert_eq!(config.max_concurrent_batches(), default_depth);
+        // An unset field stays unset on the wire.
+        assert!(
+            !serde_json::to_string(&config)
+                .unwrap()
+                .contains("overlap_scheduler")
+        );
+        for (explicit, depth) in [(true, 2), (false, 1)] {
+            config.trtllm.overlap_scheduler = Some(explicit);
+            assert_eq!(config.max_concurrent_batches(), depth);
+            let decoded: EngineConfig =
+                serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+            assert_eq!(decoded.trtllm.overlap_scheduler, Some(explicit));
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::aggregated(WorkerType::Aggregated, false)]
+    #[case::decode(WorkerType::Decode, false)]
+    #[case::prefill(WorkerType::Prefill, true)]
+    fn trtllm_draft_round_must_fit_the_token_budget(
+        #[case] worker_type: WorkerType,
+        #[case] accepted: bool,
+    ) {
+        let mut config: EngineConfig =
+            serde_json::from_value(serde_json::json!({ "backend": "trtllm" })).unwrap();
+        config.worker_type = worker_type;
+        config.aic_nextn = Some(3);
+        config.max_num_batched_tokens = 4;
+        config.validate().unwrap();
+        config.max_num_batched_tokens = 3;
+        let result = config.validate();
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+        if let Err(error) = result {
+            assert!(error.to_string().contains("one whole verification round"));
+        }
+        config.backend = Backend::Vllm;
+        config.validate().unwrap();
+    }
+
     #[test]
-    fn trtllm_overlap_scheduler_defaults_on_and_sets_the_batch_queue_depth() {
+    fn trtllm_overlap_scheduler_is_trtllm_only_and_excludes_launch() {
         let config: EngineConfig =
             serde_json::from_value(serde_json::json!({ "backend": "trtllm" })).unwrap();
-        assert!(config.trtllm.overlap_scheduler);
-        assert_eq!(config.max_concurrent_batches(), 2);
         config.validate().unwrap();
-
         let config: EngineConfig = serde_json::from_value(serde_json::json!({
             "backend": "trtllm",
             "trtllm": {"overlap_scheduler": false},
         }))
         .unwrap();
-        assert_eq!(config.max_concurrent_batches(), 1);
         config.validate().unwrap();
-        let decoded: EngineConfig =
-            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
-        assert!(!decoded.trtllm.overlap_scheduler);
 
         for backend in ["vllm", "sglang"] {
             let config: EngineConfig = serde_json::from_value(serde_json::json!({

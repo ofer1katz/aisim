@@ -296,7 +296,9 @@ enum ScheduleOutcome {
         admission: Option<AdmissionEvent>,
     },
     Blocked,
-    /// This request cannot use the remaining budget; later running requests may.
+    /// This request cannot use the remaining budget; later running requests
+    /// may (a grouped alignment split, or a TensorRT-LLM draft round that does
+    /// not fit whole).
     SkippedForAlignment,
     Rejected,
     /// The request preempted itself with this many computed tokens.
@@ -5052,13 +5054,15 @@ impl VllmCore {
             |work| (work.query_tokens, None),
         );
         // TensorRT-LLM stops its generation phase at a round that does not
-        // fit whole, so the budget left goes to context chunks.
+        // fit whole and still schedules context chunks FCFS with the budget
+        // left. Every later generation round costs the same 1 + nextn tokens,
+        // so skipping this one skips the rest of the phase.
         if mtp.is_none()
             && draft_tokens > 0
             && policy::verification_round_is_whole(self.args.scheduling_policy())
             && desired_tokens.saturating_add(draft_tokens) > *token_budget
         {
-            return Ok(ScheduleOutcome::Blocked);
+            return Ok(ScheduleOutcome::SkippedForAlignment);
         }
         // Speculative positions consume scheduler budget but are not committed
         // sequence/KV state until verification accepts them.

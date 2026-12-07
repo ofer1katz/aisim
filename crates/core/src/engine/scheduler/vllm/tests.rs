@@ -754,6 +754,32 @@ mod speculative_scheduling {
         assert_eq!(core.state.requests[&second].sequence.generated_tokens(), 1);
     }
 
+    /// TensorRT-LLM's stop ends only the generation phase: a prompt already
+    /// in progress still takes the budget left (`scheduler_v2.py`).
+    #[test]
+    fn trtllm_round_that_does_not_fit_leaves_the_budget_to_context_chunks() {
+        let mut core = core(EngineType::Trtllm);
+        let first = submit(&mut core, 1, 4, 12);
+        let second = submit(&mut core, 2, 4, 12);
+        let chunked = submit(&mut core, 3, 30, 4);
+        let mut collector = crate::engine::trace::TraceCollector::default();
+        let pass = core.execute_pass(&mut collector, 0.0);
+        assert_eq!(pass.output_signals.len(), 2);
+        assert_eq!(core.state.requests[&chunked].num_computed_tokens, 8);
+        core.args.max_num_batched_tokens = Some(6);
+        let pass = core.execute_pass(&mut collector, pass.end_ms);
+        // 6 tokens: 4 for the first round; the second round does not fit,
+        // and the in-progress prompt takes the 2 left.
+        assert!(
+            pass.output_signals
+                .iter()
+                .all(|signal| signal.uuid == first)
+        );
+        assert_eq!(pass.output_signals.len(), 4);
+        assert_eq!(core.state.requests[&second].sequence.generated_tokens(), 1);
+        assert_eq!(core.state.requests[&chunked].num_computed_tokens, 10);
+    }
+
     #[rstest]
     #[case(1)]
     #[case(2)]

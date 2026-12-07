@@ -325,6 +325,20 @@ impl ReplayComposition for RoundRobinComposition {
                 spec.adapters.scaling.provider
             )));
         }
+        if self.load_balance_method == LoadBalanceMethod::TrtllmAdp {
+            let aggregated_trtllm = matches!(spec.topology, ReplayTopology::Aggregated { .. })
+                && ReplayEngineConfig::parse(&spec.engine)?
+                    .role(WorkerStage::Aggregated)
+                    .rank
+                    .backend
+                    == crate::engine::Backend::Trtllm;
+            if !aggregated_trtllm {
+                return Err(ReplayError::InvalidSpec(
+                    "load_balance_method trtllm_adp is supported only for aggregated workers with backend=trtllm"
+                        .into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -346,10 +360,6 @@ impl ReplayComposition for RoundRobinComposition {
         _decode_dp_size: u32,
         decode_topology: Vec<WorkerTopology>,
     ) -> AnyResult<(Self::DisaggregatedPlacement, Self::DisaggregatedPlacement)> {
-        anyhow::ensure!(
-            self.load_balance_method != LoadBalanceMethod::TrtllmAdp,
-            "load_balance_method trtllm_adp is supported only for aggregated workers"
-        );
         Ok((
             PoolRoundRobinPlacement::new(prefill_topology)
                 .with_session_affinity(self.session_affinity),

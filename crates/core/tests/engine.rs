@@ -1253,7 +1253,9 @@ fn aggregated_mixed_pass_prices_only_ongoing_decoders_and_completes_together(
     // synchronous vLLM engine or a serial TensorRT-LLM executor admits it.
     let mut config: ReplayEngineConfig = serde_json::from_value(replay.engine).unwrap();
     config.rank.async_scheduling = (backend == Backend::Vllm).then_some(false);
-    config.rank.trtllm.overlap_scheduler = backend != Backend::Trtllm;
+    if backend == Backend::Trtllm {
+        config.rank.trtllm.overlap_scheduler = Some(false);
+    }
     replay.engine = serde_json::to_value(config).unwrap();
     replay.requests = vec![
         request_with_tokens("decoding", 0.0, vec![1, 2, 3, 4], 2),

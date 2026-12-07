@@ -63,7 +63,7 @@ engine:
 | `workers.aggregated.scheduler.load_balance_method` | `round_robin` | predict only | `round_robin`, `total_tokens`, or `trtllm_adp` (`backend: trtllm` only). `trtllm_adp` places a request on the attention-DP rank TensorRT-LLM's default attention-DP router picks. See [TensorRT-LLM attention-DP routing](#trtllm-adp-routing). |
 | `workers.<role>.scheduler.session_affinity` | `false` | predict only | Boolean; `--stack engine`. Every request of a session goes to the worker and attention-DP rank that served the session's first request. In disaggregated mode set the same value on `prefill` and `decode`. See [Session affinity](#session-affinity). |
 | `workers.<role>.scheduler.async_scheduling` | On except with ngram drafts or MTP + G2 without a recurrent state cache | predict only | vLLM only. Boolean. Both exceptions require synchronous scheduling. See [vLLM async scheduling](#vllm-async-scheduling). |
-| `workers.<role>.scheduler.overlap_scheduler` | `true` | predict only | TensorRT-LLM only. Boolean; `false` mirrors `disable_overlap_scheduler: true`. See [TensorRT-LLM overlap scheduler](#tensorrt-llm-overlap-scheduler). |
+| `workers.<role>.scheduler.overlap_scheduler` | `true` for aggregated and decode workers, `false` for prefill workers | predict only | TensorRT-LLM only. Boolean; `false` mirrors `disable_overlap_scheduler: true`. See [TensorRT-LLM overlap scheduler](#tensorrt-llm-overlap-scheduler). |
 | `workers.aggregated.scheduler.launch` | Unset | predict only | vLLM only, with async scheduling, on one-GPU workers (`tensor`, `pipeline`, `attention_data` and `prefill_context` of 1) and `--stack engine`. `{decode_ms, piecewise_ms, eager_ms, max_cudagraph_capture_size, eager_queue_fraction}`: CPU launch costs measured on the deployment. Outputs leave once the next pass is launched, and an arrival joins the first pass decided after it. With an `offloading_v0_32` or `simple_cpu_v0_32` CPU tier, a finished load waits for vLLM Model Runner V2 to check the connector; V1 CPU-tier timing is not covered. See [CPU-tier loads](#vllm-cpu-tier-loads) and [vLLM pass launch](#vllm-pass-launch). |
 | `workers.{aggregated,prefill}.host_loop` | `false` | fixed | SGLang only; `aggregated` in aggregated mode, `prefill` in disaggregated mode. Each pass is one overlap-scheduler iteration. Implied by `frontend` and `host_profile`. See [SGLang host loop, frontend and vision](#sglang-host-loop-frontend-and-vision). |
 | `workers.{aggregated,prefill}.frontend` | Unset | fixed | Ordered `stages`, each `{workers, service_ms, concurrency_scale}`, plus optional `measured_for` (model, frontend, feature transport and image shape the stages were measured on). Exclusive with `host_profile`. Unset together with `host_profile`, a worker with images encodes them on the GPU and prices no frontend stage, so its TTFT starts at the scheduler. |
@@ -726,8 +726,12 @@ which puts a step's loads in one event, and its
 
 ### TensorRT-LLM overlap scheduler
 
-`overlap_scheduler` mirrors TensorRT-LLM's PyExecutor overlap scheduler, on
-unless the deployment sets `disable_overlap_scheduler: true`. Each executor
+`overlap_scheduler` mirrors TensorRT-LLM's PyExecutor overlap scheduler. Left
+unset, it is on for aggregated and decode workers and off for disaggregated
+prefill workers, which TensorRT-LLM's disaggregated serving guide and AISim's
+own TensorRT-LLM generator rules run with `disable_overlap_scheduler: true`.
+Set it when a deployment differs, for example to `false` on an aggregated
+worker that sets `disable_overlap_scheduler: true`. Each executor
 iteration fetches new requests, schedules and launches its batch while the
 previous pass is still on the GPU, then waits for that pass and returns its
 outputs (`PyExecutor._executor_loop_overlap`). Replay keeps the same two

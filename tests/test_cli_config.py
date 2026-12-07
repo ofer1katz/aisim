@@ -693,7 +693,9 @@ def test_trtllm_adp_placement_is_aggregated_trtllm_only() -> None:
     assert config.engine.workers.aggregated.scheduler.load_balance_method == "trtllm_adp"
 
     engine["backend"] = "vllm"
-    with pytest.raises(ValidationError, match="trtllm_adp is supported only for aggregated workers with backend=trtllm"):
+    with pytest.raises(
+        ValidationError, match="trtllm_adp is supported only for aggregated workers with backend=trtllm"
+    ):
         CorePredictionConfig.model_validate({"engine": engine})
 
     engine = _engine()

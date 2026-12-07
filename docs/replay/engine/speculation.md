@@ -287,10 +287,12 @@ TensorRT-LLM (`backend: trtllm`) follows its PyExecutor with one-model MTP:
   pass, with no decode forward. The MTP heads run in that context forward, so
   the request's next pass verifies a full round.
 - Each later generation pass emits 1 to `nextn + 1` tokens and charges
-  `1 + nextn` tokens against `max_batched_tokens`, before any context chunk.
-  A context chunk carries no drafts. A round that does not fit the budget
-  left is not narrowed: the generation phase stops there and the request runs
-  in a later pass.
+  `1 + nextn` tokens against `max_batched_tokens`. A context chunk carries no
+  drafts. A round that does not fit the budget left is not narrowed: the
+  generation phase stops there and the request runs in a later pass, while
+  context chunks, including a prompt already in progress, still take the
+  budget left in first-come order. A TensorRT-LLM worker that drafts must set
+  `max_batched_tokens` to at least `nextn + 1`, or no round would ever fit.
 - Acceptance follows `nextn_accepted` as above. TensorRT-LLM's forced
   acceptance (`TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=f`) emits
   `1 + floor(f)` tokens, plus one more with probability `frac(f)`: the same

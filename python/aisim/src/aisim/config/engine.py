@@ -190,7 +190,9 @@ class SchedulerPredictionConfig(StrictModel):
         description=(
             "TensorRT-LLM only: model PyExecutor's overlap scheduler (on unless disable_overlap_scheduler). The "
             "executor forms the next batch while the current one runs, so an arrival joins the pass after the "
-            "committed one and a finished request's KV and slot first serve the pass after next. Unset means on."
+            "committed one and a finished request's KV and slot first serve the pass after next. Unset means on for "
+            "aggregated and decode workers and off for prefill workers, which TensorRT-LLM disaggregated "
+            "deployments run with disable_overlap_scheduler: true."
         ),
     )
     load_balance_method: Literal["round_robin", "total_tokens", "trtllm_adp"] = Field(
