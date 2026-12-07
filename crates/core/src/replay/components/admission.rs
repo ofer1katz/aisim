@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::ReplayMode;
 use crate::replay::ReplayTerminalStatus;
 use crate::replay::core::{
-    AdmissionSource as CoreAdmissionSource, ReadyArrival, ReplayWorkloadSource,
+    AdmissionSource as CoreAdmissionSource, ReadyArrival, ReplayCacheFlush, ReplayWorkloadSource,
 };
 use crate::replay::error::{ReplayError, workload_source_boundary};
 use crate::replay::loadgen::{
@@ -164,6 +164,9 @@ struct ExternalSource {
     /// Cancellations from the source's steps, held until the runtime applies
     /// them after releasing those steps' arrivals.
     cancellations: Vec<Uuid>,
+    /// A step asked for a cache flush, which the runtime applies after the
+    /// cancellations.
+    cache_flush: bool,
 }
 
 impl ExternalSource {
@@ -187,6 +190,7 @@ impl ExternalSource {
             reaction_admitted: false,
             open: FxHashSet::default(),
             cancellations: Vec::new(),
+            cache_flush: false,
         }
     }
 
@@ -204,7 +208,7 @@ impl ExternalSource {
     }
 
     /// Holds submissions until native arrivals are released. Returns whether
-    /// a step ran and neither submitted nor cancelled anything.
+    /// a step ran and neither submitted, cancelled nor flushed anything.
     fn wakeup_step(&mut self, now_ms: f64, cluster_in_flight: usize) -> Result<bool> {
         self.observe(now_ms);
         if !self.started {
@@ -225,7 +229,7 @@ impl ExternalSource {
             return Ok(false);
         }
         let submitted = self.step(now_ms, cluster_in_flight)?;
-        let empty = submitted.is_empty() && self.cancellations.is_empty();
+        let empty = submitted.is_empty() && self.cancellations.is_empty() && !self.cache_flush;
         if self.scheduled.is_empty() {
             self.scheduled = submitted;
         } else {
@@ -300,6 +304,10 @@ impl ExternalSource {
             }
             self.cancellations.push(uuid);
         }
+        self.cache_flush |= self
+            .source
+            .pop_cache_flush(now_ms)
+            .map_err(workload_source_boundary)?;
         self.wakeup_ms = self.source.next_wakeup_ms();
         if let Some(wakeup) = self.wakeup_ms
             && !(wakeup.is_finite() && wakeup > now_ms)
@@ -474,6 +482,31 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
             AdmissionSource::External(external) => std::mem::take(&mut external.cancellations),
             _ => Vec::new(),
         }
+    }
+
+    /// Whether an external source asked for a cache flush in its steps so far.
+    /// Call after applying its cancellations.
+    pub(crate) fn take_source_cache_flush(&mut self) -> bool {
+        match &mut self.source {
+            AdmissionSource::External(external) => std::mem::take(&mut external.cache_flush),
+            _ => false,
+        }
+    }
+
+    /// Tell the external source how each rank answered its cache flush.
+    pub(crate) fn on_source_cache_flush(
+        &mut self,
+        now_ms: f64,
+        ranks: &[ReplayCacheFlush],
+    ) -> Result<()> {
+        let AdmissionSource::External(external) = &mut self.source else {
+            return Ok(());
+        };
+        external.feedback(now_ms);
+        external
+            .source
+            .on_cache_flush(now_ms, ranks)
+            .map_err(workload_source_boundary)
     }
 
     /// Requires cluster and engine quiescence; native inputs are ignored.
