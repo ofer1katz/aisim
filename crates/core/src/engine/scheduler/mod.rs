@@ -281,6 +281,9 @@ pub(crate) struct AdmissionEvent {
 pub(crate) struct EnginePassResult {
     pub(crate) forward_time: ForwardTime,
     pub(crate) committed_requests: Vec<Uuid>,
+    /// Requests that the forward this pass observes ran or kept KV for
+    /// (SGLang host loop); empty otherwise.
+    pub(crate) observed_requests: Vec<Uuid>,
     pub(crate) end_ms: f64,
     /// Modeled pass boundary with serial batch selection excluded, when charged.
     pub(crate) end_without_selection_ms: Option<f64>,
@@ -440,6 +443,13 @@ impl EngineCore {
         match self {
             Self::Vllm(core) => core.is_drained(),
             Self::Sglang(core) => core.is_drained(),
+        }
+    }
+
+    pub(crate) fn has_deferred_cancellation(&self, request_id: Uuid) -> bool {
+        match self {
+            Self::Vllm(_) => false,
+            Self::Sglang(core) => core.has_deferred_cancellation(request_id),
         }
     }
 
