@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Hybrid checkpoint contract adapted and modified from SGLang (Apache-2.0).
 // Copyright 2023-2026 SGLang Team.
+// TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 overlap-scheduler batch depth
+// adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/runtime_context.py
 // See THIRD_PARTY_NOTICES.md for the complete source list and modification scope.
 // Modified behavioral adaptation of SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
@@ -653,11 +655,25 @@ pub enum TrtllmCapacityPolicy {
 }
 
 /// Serializable TensorRT-LLM scheduler controls.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrtllmConfig {
     /// Capacity scheduler policy.
     pub capacity_scheduler_policy: TrtllmCapacityPolicy,
+    /// PyExecutor's overlap scheduler (`disable_overlap_scheduler: false`,
+    /// TensorRT-LLM's default). The executor forms and launches pass k+1
+    /// while pass k runs and processes pass k's outputs afterwards, so the
+    /// engine keeps two batches committed, as vLLM async scheduling does.
+    pub overlap_scheduler: bool,
+}
+
+impl Default for TrtllmConfig {
+    fn default() -> Self {
+        Self {
+            capacity_scheduler_policy: TrtllmCapacityPolicy::default(),
+            overlap_scheduler: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1790,17 +1806,22 @@ impl EngineConfig {
     /// two with async scheduling and one without. Engine replay does not model
     /// pipeline parallelism, which would raise this depth. MTP with G2 runs
     /// synchronously, except with a recurrent state cache.
+    ///
+    /// TensorRT-LLM's overlap scheduler keeps the same two batches: iteration
+    /// k+1 schedules and launches its batch before it waits for pass k and
+    /// processes pass k's outputs (`PyExecutor._executor_loop_overlap`).
     pub(crate) fn max_concurrent_batches(&self) -> usize {
-        if self.backend == Backend::Vllm
-            && self.async_scheduling != Some(false)
-            && !(self.native_host_offload.is_some()
-                && self.aic_nextn.is_some()
-                && !self.has_recurrent_state())
-        {
-            2
-        } else {
-            1
-        }
+        let overlapped = match self.backend {
+            Backend::Vllm => {
+                self.async_scheduling != Some(false)
+                    && !(self.native_host_offload.is_some()
+                        && self.aic_nextn.is_some()
+                        && !self.has_recurrent_state())
+            }
+            Backend::Trtllm => self.trtllm.overlap_scheduler,
+            Backend::Sglang => false,
+        };
+        if overlapped { 2 } else { 1 }
     }
 
     /// The gate of a grouped prefill or decode rank. `VllmCore` construction
@@ -2132,10 +2153,14 @@ impl EngineConfig {
             self.backend == Backend::Vllm || self.async_scheduling.is_none(),
             "async_scheduling is supported only for backend=vllm"
         );
+        ensure!(
+            self.backend == Backend::Trtllm || self.trtllm == TrtllmConfig::default(),
+            "trtllm scheduler controls are supported only for backend=trtllm"
+        );
         if let Some(launch) = &self.launch {
             launch.validate()?;
             ensure!(
-                self.max_concurrent_batches() > 1,
+                self.backend == Backend::Vllm && self.max_concurrent_batches() > 1,
                 "launch requires vLLM async_scheduling"
             );
             ensure!(
@@ -4961,7 +4986,7 @@ mod tests {
 
     #[test]
     fn async_scheduling_defaults_to_vllm_and_sets_the_batch_queue_depth() {
-        for (backend, depth) in [("vllm", 2), ("sglang", 1), ("trtllm", 1)] {
+        for (backend, depth) in [("vllm", 2), ("sglang", 1), ("trtllm", 2)] {
             let mut config: EngineConfig =
                 serde_json::from_value(serde_json::json!({ "backend": backend })).unwrap();
             assert_eq!(config.async_scheduling, None);
@@ -4994,6 +5019,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn trtllm_overlap_scheduler_defaults_on_and_sets_the_batch_queue_depth() {
+        let config: EngineConfig =
+            serde_json::from_value(serde_json::json!({ "backend": "trtllm" })).unwrap();
+        assert!(config.trtllm.overlap_scheduler);
+        assert_eq!(config.max_concurrent_batches(), 2);
+        config.validate().unwrap();
+
+        let config: EngineConfig = serde_json::from_value(serde_json::json!({
+            "backend": "trtllm",
+            "trtllm": {"overlap_scheduler": false},
+        }))
+        .unwrap();
+        assert_eq!(config.max_concurrent_batches(), 1);
+        config.validate().unwrap();
+        let decoded: EngineConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert!(!decoded.trtllm.overlap_scheduler);
+
+        for backend in ["vllm", "sglang"] {
+            let config: EngineConfig = serde_json::from_value(serde_json::json!({
+                "backend": backend,
+                "trtllm": {"overlap_scheduler": false},
+            }))
+            .unwrap();
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("trtllm scheduler controls are supported only for backend=trtllm")
+            );
+        }
+
+        // `launch` times vLLM's engine loop, not TensorRT-LLM's.
+        let mut config: EngineConfig =
+            serde_json::from_value(serde_json::json!({ "backend": "trtllm" })).unwrap();
+        config.launch = Some(PassLaunchConfig {
+            decode_ms: 5.0,
+            piecewise_ms: 50.0,
+            eager_ms: 100.0,
+            max_cudagraph_capture_size: 512,
+            eager_queue_fraction: 0.0,
+        });
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("launch requires vLLM async_scheduling")
+        );
     }
 
     #[test]

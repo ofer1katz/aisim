@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Cache-salt behavior adapted from SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
+// `trtllm_adp` adapts TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77
+// (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 
 //! Public replay facade over the mechanically moved topology runtimes.
 
@@ -298,6 +300,10 @@ pub enum LoadBalanceMethod {
     RoundRobin,
     /// The rank holding the fewest placed prompt tokens.
     TotalTokens,
+    /// TensorRT-LLM's `DefaultADPRouter` on an aggregated worker: workers in
+    /// turn, then, within the worker, the attention-DP rank with the fewest
+    /// active prompt tokens among the ranks below the expected request count.
+    TrtllmAdp,
 }
 
 impl ReplayComposition for RoundRobinComposition {
@@ -329,7 +335,8 @@ impl ReplayComposition for RoundRobinComposition {
     ) -> AnyResult<Self::AggregatedPlacement> {
         Ok(AggregatedRoundRobinPlacement::new(dp_size, topology)
             .with_session_affinity(self.session_affinity)
-            .with_token_balance(self.load_balance_method == LoadBalanceMethod::TotalTokens))
+            .with_token_balance(self.load_balance_method == LoadBalanceMethod::TotalTokens)
+            .with_trtllm_adp_balance(self.load_balance_method == LoadBalanceMethod::TrtllmAdp))
     }
 
     fn create_disaggregated_placements(
@@ -339,6 +346,10 @@ impl ReplayComposition for RoundRobinComposition {
         _decode_dp_size: u32,
         decode_topology: Vec<WorkerTopology>,
     ) -> AnyResult<(Self::DisaggregatedPlacement, Self::DisaggregatedPlacement)> {
+        anyhow::ensure!(
+            self.load_balance_method != LoadBalanceMethod::TrtllmAdp,
+            "load_balance_method trtllm_adp is supported only for aggregated workers"
+        );
         Ok((
             PoolRoundRobinPlacement::new(prefill_topology)
                 .with_session_affinity(self.session_affinity),

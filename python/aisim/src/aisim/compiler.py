@@ -1038,6 +1038,8 @@ def _worker_engine_args(
         payload["async_scheduling"] = worker.scheduler.async_scheduling
     if worker.scheduler.launch is not None:
         payload["launch"] = worker.scheduler.launch.model_dump(mode="json")
+    if worker.scheduler.overlap_scheduler is not None:
+        payload["trtllm"] = {"overlap_scheduler": worker.scheduler.overlap_scheduler}
     if engine.speculation is not None:
         payload["speculation"] = engine.speculation.model_dump(mode="json")
     if engine.backend_version is not None:

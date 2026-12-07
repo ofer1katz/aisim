@@ -185,12 +185,20 @@ class SchedulerPredictionConfig(StrictModel):
             "or combines MTP and G2 host offload without a recurrent state cache."
         ),
     )
-    load_balance_method: Literal["round_robin", "total_tokens"] = Field(
+    overlap_scheduler: StrictBool | None = Field(
+        default=None,
+        description=(
+            "TensorRT-LLM only: model PyExecutor's overlap scheduler (on unless disable_overlap_scheduler). The "
+            "executor forms the next batch while the current one runs, so an arrival joins the pass after the "
+            "committed one and a finished request's KV and slot first serve the pass after next. Unset means on."
+        ),
+    )
+    load_balance_method: Literal["round_robin", "total_tokens", "trtllm_adp"] = Field(
         default="round_robin",
         description=(
             "Aggregated workers and SGLang PD decode: how a request picks its attention-DP rank (SGLang "
             "--load-balance-method). total_tokens sends it to the rank holding the fewest tokens; round_robin takes "
-            "ranks in turn."
+            "ranks in turn; trtllm_adp (aggregated TensorRT-LLM only) follows TensorRT-LLM's DefaultADPRouter."
         ),
     )
     session_affinity: StrictBool = Field(
@@ -2214,6 +2222,7 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("scheduler_select_time_ms", "sglang", 0.0),
             ("async_scheduling", "vllm", None),
             ("launch", "vllm", None),
+            ("overlap_scheduler", "trtllm", None),
         ):
             if engine.backend != backend and getattr(worker.scheduler, field) != default:
                 raise ValueError(f"workers.{role}.scheduler.{field} is supported only for backend={backend}")
@@ -2223,6 +2232,13 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             and worker.host_loop
         ):
             raise ValueError(f"workers.{role}.scheduler.scheduler_select_time_ms requires host_loop=false")
+        if worker.scheduler.load_balance_method == "trtllm_adp" and (
+            engine.backend != "trtllm" or role != "aggregated"
+        ):
+            raise ValueError(
+                f"workers.{role}.scheduler.load_balance_method=trtllm_adp is supported only for aggregated "
+                "workers with backend=trtllm"
+            )
         if worker.scheduler.load_balance_method != "round_robin" and role != "aggregated":
             if engine.backend != "sglang":
                 raise ValueError(f"workers.{role}.scheduler.load_balance_method is supported only for backend=sglang")

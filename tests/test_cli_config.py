@@ -582,6 +582,8 @@ def test_prediction_accepts_neutral_backend_scheduler_defaults(backend: str) -> 
         ("trtllm", "prefill_schedule_interval", 2, "vllm"),
         ("sglang", "async_scheduling", True, "vllm"),
         ("trtllm", "async_scheduling", False, "vllm"),
+        ("vllm", "overlap_scheduler", False, "trtllm"),
+        ("sglang", "overlap_scheduler", True, "trtllm"),
         (
             "sglang",
             "launch",
@@ -648,6 +650,57 @@ def test_prediction_rejects_non_boolean_async_scheduling(value) -> None:
     engine["workers"]["aggregated"] = {"scheduler": {"async_scheduling": value}}
 
     with pytest.raises(ValidationError, match="async_scheduling"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize("value", [None, False, True])
+def test_trtllm_overlap_scheduler_compiles_to_the_trtllm_rank_block(value) -> None:
+    from aisim.compiler import _worker_engine_args
+
+    engine = _engine()
+    engine["backend"] = "trtllm"
+    scheduler = {} if value is None else {"overlap_scheduler": value}
+    engine["workers"]["aggregated"] = {"scheduler": scheduler}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+
+    worker = config.engine.workers.aggregated
+    assert worker.scheduler.overlap_scheduler is value
+    payload = _worker_engine_args(config.engine, worker, "aggregated", transfer_bytes_per_token=None)
+    if value is None:
+        assert "trtllm" not in payload
+    else:
+        assert payload["trtllm"] == {"overlap_scheduler": value}
+
+
+@pytest.mark.parametrize("value", [1, 0, "true"])
+def test_prediction_rejects_non_boolean_overlap_scheduler(value) -> None:
+    engine = _engine()
+    engine["backend"] = "trtllm"
+    engine["workers"]["aggregated"] = {"scheduler": {"overlap_scheduler": value}}
+
+    with pytest.raises(ValidationError, match="overlap_scheduler"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_trtllm_adp_placement_is_aggregated_trtllm_only() -> None:
+    engine = _engine()
+    engine["backend"] = "trtllm"
+    engine["workers"]["aggregated"] = {
+        "parallelism": {"attention_data": 2},
+        "scheduler": {"load_balance_method": "trtllm_adp"},
+    }
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated.scheduler.load_balance_method == "trtllm_adp"
+
+    engine["backend"] = "vllm"
+    with pytest.raises(ValidationError, match="trtllm_adp is supported only for aggregated workers with backend=trtllm"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+    engine = _engine()
+    engine["backend"] = "trtllm"
+    engine["mode"] = "disaggregated"
+    engine["workers"] = {"prefill": {}, "decode": {"scheduler": {"load_balance_method": "trtllm_adp"}}}
+    with pytest.raises(ValidationError, match="trtllm_adp is supported only for aggregated workers"):
         CorePredictionConfig.model_validate({"engine": engine})
 
 

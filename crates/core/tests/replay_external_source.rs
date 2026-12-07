@@ -158,6 +158,9 @@ fn spec_with(
     if backend == Backend::Vllm && prefill_ms == 0.0 {
         rank.async_scheduling = Some(false);
     }
+    if backend == Backend::Trtllm && prefill_ms == 0.0 {
+        rank.trtllm.overlap_scheduler = false;
+    }
     tune(&mut rank);
     // Prefill and decode roles inherit the shared rank when left unset.
     let engine = ReplayEngineConfig {
