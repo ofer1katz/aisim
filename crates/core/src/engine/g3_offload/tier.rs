@@ -14,7 +14,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard};
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct G3IoStats {
@@ -98,7 +100,35 @@ struct Worker {
     uncollected: usize,
 }
 
-pub(crate) type SharedG3Tier = Arc<Mutex<G3Tier>>;
+/// A G3 tier and an epoch that moves each time the tier is locked for change,
+/// which tells a rank whether the deadline it last read can have moved.
+pub(crate) struct LockedG3Tier {
+    tier: Mutex<G3Tier>,
+    epoch: AtomicU64,
+}
+
+impl LockedG3Tier {
+    /// The tier, for change. Its holders take turns, so the epoch needs no
+    /// atomic add.
+    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, G3Tier>> {
+        let tier = self.tier.lock();
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        self.epoch.store(epoch + 1, Ordering::Relaxed);
+        tier
+    }
+
+    /// The tier, for queries only, which leave the epoch alone.
+    pub(crate) fn read(&self) -> impl Deref<Target = G3Tier> {
+        self.tier.lock().unwrap()
+    }
+
+    /// The count of locks for change so far.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+}
+
+pub(crate) type SharedG3Tier = Arc<LockedG3Tier>;
 
 pub(crate) struct G3Tier {
     config: G3OffloadConfig,
@@ -118,6 +148,7 @@ pub(crate) struct G3Tier {
 }
 
 impl G3Tier {
+    #[allow(clippy::new_ret_no_self)] // A tier is only used behind its lock.
     pub(crate) fn new(
         config: G3OffloadConfig,
         workers: usize,
@@ -162,7 +193,10 @@ impl G3Tier {
         for worker in 0..workers {
             tier.register_worker(worker)?;
         }
-        Ok(Arc::new(Mutex::new(tier)))
+        Ok(Arc::new(LockedG3Tier {
+            tier: Mutex::new(tier),
+            epoch: AtomicU64::new(0),
+        }))
     }
 
     pub(crate) fn current_time_ms(&self) -> f64 {
